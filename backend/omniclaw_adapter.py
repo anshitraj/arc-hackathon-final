@@ -54,7 +54,9 @@ class OfficialOmniClawAdapter:
     def __init__(self) -> None:
         # OmniClaw's file-lock keys include ":" which is not filename-safe on Windows.
         # Default to in-memory storage locally unless user explicitly configured otherwise.
-        if os.name == "nt" and not os.getenv("OMNICLAW_STORAGE_BACKEND"):
+        # Vercel serverless filesystem is read-only except /tmp, so force memory there too.
+        running_on_vercel = bool(os.getenv("VERCEL"))
+        if (os.name == "nt" or running_on_vercel) and not os.getenv("OMNICLAW_STORAGE_BACKEND"):
             os.environ["OMNICLAW_STORAGE_BACKEND"] = "memory"
 
         self.circle_api_key = os.getenv("CIRCLE_API_KEY", "").strip()
