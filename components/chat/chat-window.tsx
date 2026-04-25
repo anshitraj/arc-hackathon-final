@@ -11,17 +11,9 @@ import {
   WarningCircleIcon,
 } from "@phosphor-icons/react"
 
-import {
-  endpoints,
-  getSuggestionsForEndpoint,
-  modelGroups,
-} from "@/components/chat/chat-data"
-import type {
-  ChatMessage,
-  TraceStep,
-  TraceStepStatus,
-  TraceSubStep,
-} from "@/components/chat/types"
+import { endpoints, getSuggestionsForEndpoint } from "@/components/chat/chat-data"
+import type { ChatMessage, TraceStep, TraceStepStatus, TraceSubStep } from "@/components/chat/types"
+import { Button } from "@/components/ui/button"
 import {
   ChainOfThought,
   ChainOfThoughtContent,
@@ -34,7 +26,6 @@ import {
   ChatContainerRoot,
   ChatContainerScrollAnchor,
 } from "@/components/ui/chat-container"
-import { Input } from "@/components/ui/input"
 import { Loader } from "@/components/ui/loader"
 import { Message, MessageContent } from "@/components/ui/message"
 import {
@@ -55,29 +46,31 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Tool, type ToolPart } from "@/components/ui/tool"
-import { Button } from "@/components/ui/button"
+import {
+  executeAgentPlan,
+  getAgentModels,
+  getAgentPlan,
+  getFinalAnswer,
+  type ModelGroup,
+  type ProviderOption,
+} from "@/lib/agent/client"
+import type { AgentPlan } from "@/lib/agent/types"
+import { emitRefreshEvent, pushSessionActivity, resolveTxHash } from "@/lib/omniclaw-client"
 import { cn } from "@/lib/utils"
 
-type ClarificationRequest = {
-  message: string
-  paramName: string
-  value: string
-  originalPrompt: string
+const createId = (prefix: string) => `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`
+
+type PlanState = {
+  plan: AgentPlan
+  model: string
+  provider: ProviderOption
 }
 
-const delay = (ms: number) =>
-  new Promise((resolve) => setTimeout(resolve, ms * 2))
-
-const createId = (prefix: string) =>
-  `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`
-
 const traceTitles = [
-  "Reviewing your request",
-  "Checking API endpoints",
-  "Calculating transaction estimates",
-  "Running payment guards",
-  "Executing payments",
-  "Completed",
+  "AI Planning",
+  "Waiting for Confirmation",
+  "OmniClaw Execution",
+  "Final Answer",
 ]
 
 const createInitialSteps = (): TraceStep[] =>
@@ -87,104 +80,20 @@ const createInitialSteps = (): TraceStep[] =>
     subtitle: "",
     activityLog: [],
     status: "pending",
-    subSteps: index + 1 === 3 || index + 1 === 5 ? [] : undefined,
+    subSteps: index + 1 === 3 ? [] : undefined,
   }))
-
-const inspectTools: TraceSubStep[] = [
-  {
-    id: "inspect-twitter",
-    type: "tool",
-    toolName: "inspect",
-    route: "/api/v1/x402/inspect",
-    status: "completed",
-    input: {
-      endpoint: "https://api.aisa.one/apis/v2/twitter/user/info",
-    },
-    output: {
-      price: "$0.0004 USDC",
-      method: "x402",
-      accepts: "USDC",
-    },
-  },
-  {
-    id: "inspect-search",
-    type: "tool",
-    toolName: "inspect",
-    route: "/api/v1/x402/inspect",
-    status: "completed",
-    input: {
-      endpoint: "https://api.aisa.one/api/v1/multi-search",
-    },
-    output: {
-      price: "$0.0010 USDC",
-      method: "x402",
-      accepts: "USDC",
-    },
-  },
-]
-
-const paymentTools: TraceSubStep[] = [
-  {
-    id: "pay-twitter",
-    type: "tool",
-    toolName: "pay",
-    route: "/api/v1/pay",
-    status: "completed",
-    input: {
-      endpoint: "https://api.aisa.one/apis/v2/twitter/user/info",
-      amount: "$0.0004 USDC",
-      idempotencyKey: "oc_1776966053861",
-    },
-    output: {
-      status: "confirmed",
-      txHash: "227bc5d2-2195-4498",
-      route: "OmniClaw Buyer x402",
-      data: {
-        handle: "@linus__torvalds",
-        followers: 213840,
-        verified: false,
-      },
-    },
-  },
-  {
-    id: "pay-search",
-    type: "tool",
-    toolName: "pay",
-    route: "/api/v1/pay",
-    status: "completed",
-    input: {
-      endpoint: "https://api.aisa.one/api/v1/multi-search",
-      amount: "$0.0010 USDC",
-      idempotencyKey: "oc_1776966053862",
-    },
-    output: {
-      status: "confirmed",
-      txHash: "514cc8a1-9d93-4b81",
-      route: "OmniClaw Buyer x402",
-      data: {
-        answer: "Linux was created by Linus Torvalds in 1991.",
-        sources: ["kernel.org", "wikipedia.org"],
-      },
-    },
-  },
-]
 
 function updateStep(steps: TraceStep[], id: number, patch: Partial<TraceStep>) {
   return steps.map((step) => {
-    if (step.id !== id) {
-      return step
-    }
+    if (step.id !== id) return step
 
     const subtitle = patch.subtitle ?? step.subtitle
-    const shouldAppendActivity =
-      patch.subtitle !== undefined && patch.subtitle !== step.subtitle
+    const shouldAppend = patch.subtitle !== undefined && patch.subtitle !== step.subtitle
 
     return {
       ...step,
       ...patch,
-      activityLog: shouldAppendActivity
-        ? [...step.activityLog, subtitle]
-        : (patch.activityLog ?? step.activityLog),
+      activityLog: shouldAppend ? [...step.activityLog, subtitle] : (patch.activityLog ?? step.activityLog),
     }
   })
 }
@@ -203,31 +112,8 @@ function toToolPart(subStep: TraceSubStep): ToolPart {
     state: stateByStatus[subStep.status],
     input: subStep.input,
     output: subStep.output,
-    errorText:
-      subStep.status === "failed"
-        ? "The tool call could not be completed."
-        : undefined,
+    errorText: subStep.status === "failed" ? "Step failed." : undefined,
   }
-}
-
-function needsClarification(prompt: string) {
-  const lowerPrompt = prompt.toLowerCase()
-  return (
-    (lowerPrompt.includes("follows me") ||
-      lowerPrompt.includes("follow me") ||
-      lowerPrompt.includes("my twitter")) &&
-    !/@[a-z0-9_]+/i.test(prompt)
-  )
-}
-
-function buildAssistantMessage(selectedSkill: string) {
-  return [
-    `I routed this through **${selectedSkill}** and completed the simulated x402 payment flow.`,
-    "",
-    "- Linux was created by **Linus Torvalds** in 1991.",
-    "- The paid Twitter profile lookup returned **213,840 followers** for the demo handle.",
-    "- Total simulated spend: **$0.0014 USDC** across **2 endpoints**.",
-  ].join("\n")
 }
 
 function AgentExecutionTrace({ steps }: { steps: TraceStep[] }) {
@@ -237,29 +123,23 @@ function AgentExecutionTrace({ steps }: { steps: TraceStep[] }) {
     <section className="w-full max-w-xl rounded-lg border border-divider bg-card p-4 text-card-foreground">
       <div className="mb-4 flex items-center justify-between gap-3">
         <div>
-          <h3 className="font-medium text-foreground">Execution Trace</h3>
+          <h3 className="font-medium text-foreground">Execution Timeline</h3>
           <p className="mt-1 text-sm text-muted-foreground">
-            Inspecting routes, guards, payments, and response payloads.
+            AI plans the API workflow. OmniClaw governs the money.
           </p>
         </div>
       </div>
 
       <ChainOfThought>
-        {visibleSteps.map((step) => (
-          <TraceStepView key={step.id} step={step} />
+        {visibleSteps.map((step, index) => (
+          <TraceStepView key={step.id} step={step} isLast={index === visibleSteps.length - 1} />
         ))}
       </ChainOfThought>
     </section>
   )
 }
 
-function TraceStepView({
-  step,
-  isLast,
-}: {
-  step: TraceStep
-  isLast?: boolean
-}) {
+function TraceStepView({ step, isLast }: { step: TraceStep; isLast?: boolean }) {
   const isActive = step.status === "active"
   const isFailed = step.status === "failed"
   const activityLog = isActive ? [] : step.activityLog
@@ -286,27 +166,20 @@ function TraceStepView({
         <span className="flex w-full min-w-0 flex-col">
           <span>{step.title}</span>
           {isActive && step.subtitle ? (
-            <Loader
-              variant="text-shimmer"
-              size="sm"
-              text={step.subtitle}
-              className="mt-1"
-            />
+            <Loader variant="text-shimmer" size="sm" text={step.subtitle} className="mt-1" />
           ) : null}
         </span>
       </ChainOfThoughtTrigger>
       <ChainOfThoughtContent>
         {activityLog.length > 0 || step.subSteps?.length ? (
           <div className="space-y-3">
-            {activityLog.length > 0 ? (
-              <ActivityLogDisclosure items={activityLog} />
-            ) : null}
+            {activityLog.map((item, index) => (
+              <ChainOfThoughtItem key={`${item}-${index}`} className="text-sm">
+                {item}
+              </ChainOfThoughtItem>
+            ))}
             {step.subSteps?.map((subStep) => (
-              <Tool
-                key={subStep.id}
-                toolPart={toToolPart(subStep)}
-                defaultOpen={subStep.status === "active"}
-              />
+              <Tool key={subStep.id} toolPart={toToolPart(subStep)} defaultOpen={false} />
             ))}
           </div>
         ) : null}
@@ -315,346 +188,481 @@ function TraceStepView({
   )
 }
 
-function ActivityLogItems({ items }: { items: string[] }) {
-  return (
-    <div className="space-y-1">
-      {items.map((item, index) => (
-        <ChainOfThoughtItem key={`${item}-${index}`} className="text-sm">
-          {item}
-        </ChainOfThoughtItem>
-      ))}
-    </div>
-  )
-}
+function PlanCard({
+  planState,
+  onConfirm,
+  onCancel,
+  disabled,
+}: {
+  planState: PlanState
+  onConfirm: () => void
+  onCancel: () => void
+  disabled: boolean
+}) {
+  const { plan, model, provider } = planState
 
-function ActivityLogDisclosure({ items }: { items: string[] }) {
-  const latestActivity = items.at(-1)
-  const previousActivity = items.slice(0, -1)
-
-  if (!latestActivity) {
-    return null
-  }
-
-  if (previousActivity.length === 0) {
+  if (!plan.steps.length) {
     return (
-      <ChainOfThoughtItem className="text-sm">
-        {latestActivity}
-      </ChainOfThoughtItem>
+      <div className="w-full max-w-xl rounded-xl border border-divider bg-card p-4">
+        <p className="text-sm text-muted-foreground">{plan.message}</p>
+      </div>
     )
   }
 
   return (
-    <ChainOfThought className="w-full">
-      <ChainOfThoughtStep>
-        <ChainOfThoughtTrigger
-          hideDefaultIcon
-          inlineCaret
-          className="w-full min-w-0 text-sm"
-        >
-          {latestActivity}
-        </ChainOfThoughtTrigger>
-        <ChainOfThoughtContent className="[&>div]:block [&>div>div]:mt-1">
-          <ActivityLogItems items={previousActivity} />
-        </ChainOfThoughtContent>
-      </ChainOfThoughtStep>
-    </ChainOfThought>
-  )
-}
-
-function ClarificationCard({
-  request,
-  onValueChange,
-  onSubmit,
-}: {
-  request: ClarificationRequest
-  onValueChange: (value: string) => void
-  onSubmit: () => void
-}) {
-  return (
-    <div className="w-full max-w-xl rounded-xl border border-amber-500/30 bg-zinc-900 p-4">
-      <p className="text-foreground">{request.message}</p>
-      <label className="mt-4 block text-sm font-medium tracking-widest text-muted-foreground uppercase">
-        {request.paramName}
-      </label>
-      <div className="mt-2 flex gap-2">
-        <Input
-          value={request.value}
-          onChange={(event) => onValueChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault()
-              onSubmit()
-            }
-          }}
-          placeholder="@username"
-          className="h-9 bg-background"
-        />
-        <Button
-          type="button"
-          onClick={onSubmit}
-          disabled={!request.value.trim()}
-          className="h-9 bg-primary text-primary-foreground"
-        >
-          Submit
+    <div className="w-full max-w-xl rounded-xl border border-divider bg-card p-4">
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-foreground">Agent Plan</p>
+        <p className="text-xs text-muted-foreground">
+          Provider: {provider} | Model: {model}
+        </p>
+        <p className="text-sm text-muted-foreground">{plan.summary}</p>
+      </div>
+      <div className="mt-3 space-y-2">
+        {plan.steps.map((step) => (
+          <div key={step.id} className="rounded-lg border border-divider bg-background/30 p-3 text-sm">
+            <p className="font-medium text-foreground">{step.toolName}</p>
+            <p className="text-muted-foreground">{step.reason}</p>
+            <p className="font-mono text-xs text-muted-foreground">
+              {step.endpoint} | {step.estimatedCostUSDC} USDC
+            </p>
+          </div>
+        ))}
+      </div>
+      <p className="mt-3 font-mono text-sm text-payment">Total estimated: {plan.totalEstimatedCostUSDC} USDC</p>
+      <div className="mt-3 flex gap-2">
+        <Button size="sm" onClick={onConfirm} disabled={disabled} className="bg-primary text-primary-foreground">
+          Confirm and run
+        </Button>
+        <Button size="sm" variant="outline" onClick={onCancel} disabled={disabled}>
+          Cancel
         </Button>
       </div>
     </div>
   )
 }
 
+/**
+ * Detect if the user is selecting a previously-displayed product by position.
+ * Returns a 0-based index if matched, or -1 if not a selection.
+ */
+function parseSelectionIndex(text: string): number {
+  const t = text.toLowerCase().trim()
+  const ordinalMap: Record<string, number> = {
+    first: 0, "1st": 0, one: 0, "#1": 0,
+    second: 0 + 1, "2nd": 1, two: 1, "#2": 1,
+    third: 2, "3rd": 2, three: 2, "#3": 2,
+    fourth: 3, "4th": 3, four: 3, "#4": 3,
+    fifth: 4, "5th": 4, five: 4, "#5": 4,
+  }
+  // Check for patterns like "buy the 1st one", "get me second", "order #2"
+  const selectionVerbs = ["buy", "purchase", "order", "get", "select", "choose", "pick", "i want", "i'll take", "go with"]
+  const hasSelectionVerb = selectionVerbs.some((verb) => t.includes(verb))
+  if (!hasSelectionVerb) return -1
+
+  for (const [key, index] of Object.entries(ordinalMap)) {
+    if (t.includes(key)) return index
+  }
+  // Check for plain digit like "buy 1", "get 2"
+  const digitMatch = t.match(/\b(\d)\b/)
+  if (digitMatch) {
+    const n = Number.parseInt(digitMatch[1], 10)
+    if (n >= 1 && n <= 10) return n - 1
+  }
+  return -1
+}
+
 export function ChatWindow() {
-  const [selectedModel, setSelectedModel] = React.useState("gemini-2.0-flash")
+  const [selectedProvider, setSelectedProvider] = React.useState<ProviderOption>("auto")
+  const [selectedModel, setSelectedModel] = React.useState("")
   const [selectedEndpoint, setSelectedEndpoint] = React.useState("Auto")
+  const [modelGroups, setModelGroups] = React.useState<ModelGroup[]>([])
   const [input, setInput] = React.useState("")
   const [messages, setMessages] = React.useState<ChatMessage[]>([])
   const [isProcessing, setIsProcessing] = React.useState(false)
-  const [showInitialLoader, setShowInitialLoader] = React.useState(false)
   const [steps, setSteps] = React.useState<TraceStep[]>(createInitialSteps)
-  const [clarificationRequest, setClarificationRequest] =
-    React.useState<ClarificationRequest | null>(null)
-  const runIdRef = React.useRef(0)
+  const [planState, setPlanState] = React.useState<PlanState | null>(null)
+  const [deferredAnswerId, setDeferredAnswerId] = React.useState<string | null>(null)
 
-  const isAutoRoute = selectedEndpoint === "Auto"
-  const RouteIcon = isAutoRoute ? ShuffleIcon : ArrowsSplitIcon
-  const suggestions = React.useMemo(
-    () => getSuggestionsForEndpoint(selectedEndpoint),
-    [selectedEndpoint]
-  )
-  const totalSpent =
-    steps[5]?.status === "completed" ? "$0.0014 USDC" : "$0.0000 USDC"
-  const apiCalls = steps[5]?.status === "completed" ? 2 : 0
-  const sessionTitle = messages[0]?.content
-    ? messages[0].content.slice(0, 44)
-    : "New OmniClaw session"
+  // Track the last product results so "buy 1st one" references work
+  const lastProductResultsRef = React.useRef<Array<Record<string, unknown>> | null>(null)
+
+  const suggestions = React.useMemo(() => getSuggestionsForEndpoint(selectedEndpoint), [selectedEndpoint])
   const hasTrace = steps.some((step) => step.status !== "pending")
-  const finalAssistantMessage =
-    hasTrace && messages.at(-1)?.role === "assistant" ? messages.at(-1) : null
-  const visibleMessages = finalAssistantMessage
-    ? messages.slice(0, -1)
-    : messages
+  const sessionTitle = messages[0]?.content ? messages[0].content.slice(0, 44) : "New OmniClaw session"
+  const deferredAnswer = React.useMemo(
+    () => (deferredAnswerId ? messages.find((message) => message.id === deferredAnswerId) || null : null),
+    [messages, deferredAnswerId]
+  )
+  const visibleMessages = React.useMemo(
+    () => (deferredAnswerId ? messages.filter((message) => message.id !== deferredAnswerId) : messages),
+    [messages, deferredAnswerId]
+  )
+
+  const totalPaid = React.useMemo(() => {
+    const execution = steps[2]?.subSteps || []
+    const paid = execution
+      .map((sub) => Number.parseFloat(String(sub.output?.paymentAmount || "0")))
+      .filter((amount) => Number.isFinite(amount))
+      .reduce((sum, value) => sum + value, 0)
+    return paid.toFixed(4)
+  }, [steps])
+
+  const apiCalls = steps[2]?.subSteps?.length || 0
 
   React.useEffect(() => {
-    return () => {
-      runIdRef.current += 1
+    const loadModels = async () => {
+      const result = await getAgentModels()
+      if (result.ok) {
+        setModelGroups(result.groups)
+        const firstModel = result.groups.flatMap((group) => group.models).find((model) => model.enabled)
+        setSelectedModel(firstModel?.id || result.groups.flatMap((group) => group.models)[0]?.id || "")
+      }
     }
+    void loadModels()
   }, [])
 
-  const runDemo = React.useCallback(
-    async (prompt: string, options?: { skipClarification?: boolean }) => {
-      const runId = runIdRef.current + 1
-      runIdRef.current = runId
+  const submitPrompt = React.useCallback(async () => {
+    const prompt = input.trim()
+    if (!prompt || isProcessing) return
 
-      const updateSteps = (updater: (current: TraceStep[]) => TraceStep[]) => {
-        if (runIdRef.current === runId) {
-          setSteps((current) => updater(current))
-        }
+    setMessages((current) => [...current, { id: createId("user"), role: "user", content: prompt }])
+    setInput("")
+    setIsProcessing(true)
+    setPlanState(null)
+    setDeferredAnswerId(null)
+    setSteps(createInitialSteps())
+
+    // --- Selection interception: detect "buy 1st one" style messages ---
+    const selectionIdx = parseSelectionIndex(prompt)
+    const prevProducts = lastProductResultsRef.current
+    if (selectionIdx >= 0 && prevProducts && selectionIdx < prevProducts.length) {
+      const selected = prevProducts[selectionIdx]
+      const productName = String(selected.name || "Selected Product")
+      const productPrice = Number(selected.priceUsd || 5)
+      const buyUrl = String(selected.buyUrl || "https://demo.store/products/selected")
+
+      // Build a synthetic plan for purchasing the selected product
+      const purchasePlan: AgentPlan = {
+        ok: true,
+        provider: "fallback",
+        originalPrompt: prompt,
+        summary: `Purchase: ${productName}`,
+        steps: [
+          {
+            id: "step_1",
+            toolId: "product_discovery",
+            toolName: "Product Purchase",
+            reason: `User selected "${productName}" ($${productPrice.toFixed(2)}) from previous results.`,
+            endpoint: "http://localhost:8090/api/products",
+            estimatedCostUSDC: productPrice.toFixed(4),
+            input: { q: productName },
+          },
+        ],
+        totalEstimatedCostUSDC: productPrice.toFixed(4),
+        requiresUserConfirmation: true,
+        message: `Purchase **${productName}** for **$${productPrice.toFixed(2)} USDC**?\n\nThis will execute an on-chain payment and provide a verifiable proof of purchase.\n\n🔗 Product: ${buyUrl}`,
       }
 
-      setIsProcessing(true)
-      setShowInitialLoader(true)
-      setClarificationRequest(null)
-      setSteps(createInitialSteps())
+      setSteps((current) => updateStep(current, 1, { status: "completed", subtitle: `Selected: ${productName}` }))
+      setSteps((current) => updateStep(current, 2, { status: "active", subtitle: "Waiting for your confirmation." }))
+      setPlanState({ plan: purchasePlan, model: selectedModel, provider: selectedProvider })
+      setIsProcessing(false)
+      return
+    }
 
-      await delay(650)
-      if (runIdRef.current !== runId) return
-      setShowInitialLoader(false)
+    setSteps((current) => updateStep(current, 1, { status: "active", subtitle: "AI is planning tool workflow..." }))
 
-      updateSteps((current) =>
-        updateStep(current, 1, {
-          status: "active",
-          subtitle: "Generating chat session title...",
-        })
-      )
-      await delay(650)
-      updateSteps((current) =>
-        updateStep(current, 1, {
-          status: "completed",
-          subtitle: "Request reviewed.",
-        })
-      )
+    const plan = await getAgentPlan({
+      provider: selectedProvider,
+      model: selectedModel,
+      prompt,
+    })
 
-      updateSteps((current) =>
-        updateStep(current, 2, {
-          status: "active",
-          subtitle: isAutoRoute
-            ? "Evaluating Multi-Source Search..."
-            : `Evaluating ${selectedEndpoint}...`,
-        })
-      )
-      await delay(700)
-      updateSteps((current) =>
-        updateStep(current, 2, {
-          status: "completed",
-          subtitle: "2 candidate endpoints selected.",
-        })
-      )
-
-      if (!options?.skipClarification && needsClarification(prompt)) {
-        setClarificationRequest({
-          originalPrompt: prompt,
-          value: "",
-          paramName: "Twitter handle",
-          message:
-            "What's your Twitter handle? I need it to check that relationship.",
-        })
-        setIsProcessing(false)
-        return
-      }
-
-      updateSteps((current) =>
-        updateStep(current, 3, {
-          status: "active",
-          subtitle: "Inspecting /twitter/user/info...",
-          subSteps: [
-            { ...inspectTools[0], status: "active", output: undefined },
-          ],
-        })
-      )
-      await delay(750)
-      updateSteps((current) =>
-        updateStep(current, 3, {
-          status: "active",
-          subtitle: "Inspecting /api/v1/multi-search...",
-          subSteps: [
-            inspectTools[0],
-            { ...inspectTools[1], status: "active", output: undefined },
-          ],
-        })
-      )
-      await delay(750)
-      updateSteps((current) =>
-        updateStep(current, 3, {
-          status: "completed",
-          subtitle: "Estimated total: $0.0014 USDC.",
-          subSteps: inspectTools,
-        })
-      )
-
-      updateSteps((current) =>
-        updateStep(current, 4, {
-          status: "active",
-          subtitle: "Assessing daily budget...",
-        })
-      )
-      await delay(450)
-      updateSteps((current) =>
-        updateStep(current, 4, {
-          status: "active",
-          subtitle: "Checking against allowed recipients...",
-        })
-      )
-      await delay(450)
-      updateSteps((current) =>
-        updateStep(current, 4, {
-          status: "completed",
-          subtitle: "All guards passed.",
-        })
-      )
-
-      updateSteps((current) =>
-        updateStep(current, 5, {
-          status: "active",
-          subtitle: "Paying twitter/user/info - $0.0004 USDC...",
-          subSteps: [
-            { ...paymentTools[0], status: "active", output: undefined },
-          ],
-        })
-      )
-      await delay(850)
-      updateSteps((current) =>
-        updateStep(current, 5, {
-          status: "active",
-          subtitle: "Paying api/v1/multi-search - $0.0010 USDC...",
-          subSteps: [
-            paymentTools[0],
-            { ...paymentTools[1], status: "active", output: undefined },
-          ],
-        })
-      )
-      await delay(850)
-      updateSteps((current) =>
-        updateStep(current, 5, {
-          status: "completed",
-          subtitle: "2 payments confirmed.",
-          subSteps: paymentTools,
-        })
-      )
-
-      updateSteps((current) =>
-        updateStep(current, 6, {
-          status: "completed",
-          subtitle: "Total spent: $0.0014 USDC - 2 endpoints called.",
-        })
-      )
-
+    if (!plan.ok) {
+      setSteps((current) => updateStep(current, 1, { status: "failed", subtitle: "Planning failed." }))
       setMessages((current) => [
         ...current,
         {
           id: createId("assistant"),
           role: "assistant",
-          content: buildAssistantMessage(selectedEndpoint),
+          content: plan.message || "Planning failed. Please try again.",
+        },
+      ])
+      setPlanState(null)
+      setDeferredAnswerId(null)
+      setIsProcessing(false)
+      return
+    }
+
+    setSteps((current) => updateStep(current, 1, { status: "completed", subtitle: "Plan generated." }))
+    setSteps((current) => updateStep(current, 2, { status: "active", subtitle: "Waiting for your confirmation." }))
+
+    setPlanState({ plan, model: selectedModel, provider: selectedProvider })
+
+    if (!plan.steps.length) {
+      setMessages((current) => [
+        ...current,
+        {
+          id: createId("assistant"),
+          role: "assistant",
+          content: plan.message,
+        },
+      ])
+      setSteps(createInitialSteps())
+      setPlanState(null)
+      setDeferredAnswerId(null)
+      setIsProcessing(false)
+    } else {
+      setIsProcessing(false)
+    }
+  }, [input, isProcessing, selectedModel, selectedProvider])
+
+  const confirmPlan = React.useCallback(async () => {
+    if (!planState) return
+
+    setIsProcessing(true)
+    setSteps((current) => updateStep(current, 2, { status: "completed", subtitle: "User confirmed execution." }))
+    setSteps((current) => updateStep(current, 3, { status: "active", subtitle: "Running inspect -> policy -> pay -> response." }))
+
+    const execution = await executeAgentPlan({ plan: planState.plan, confirmed: true })
+
+    if (!execution.ok || !execution.steps) {
+      setSteps((current) => updateStep(current, 3, { status: "failed", subtitle: execution.error || "Execution failed." }))
+      setMessages((current) => [
+        ...current,
+        {
+          id: createId("assistant"),
+          role: "assistant",
+          content: execution.error || "Execution failed. OmniClaw payment was not completed.",
         },
       ])
       setIsProcessing(false)
-    },
-    [isAutoRoute, selectedEndpoint]
-  )
+      setPlanState(null)
+      setDeferredAnswerId(null)
+      return
+    }
 
-  const handleSubmit = React.useCallback(() => {
-    const prompt = input.trim()
-    if (!prompt || isProcessing || clarificationRequest) return
+    const subSteps: TraceSubStep[] = []
+    const paymentProofLines: string[] = []
 
+    for (const step of execution.steps) {
+      const inspect = (step.inspect as Record<string, unknown>) || {}
+      const payment = (step.payment as Record<string, unknown>) || {}
+      const response = (step.response as Record<string, unknown>) || {}
+      const toolId = String(step.toolId || "tool")
+
+      subSteps.push({
+        id: createId("inspect"),
+        type: "tool",
+        toolName: "inspect",
+        route: "/api/omniclaw/inspect",
+        status: inspect.ok ? "completed" : "failed",
+        input: { toolId },
+        output: inspect,
+      })
+
+      subSteps.push({
+        id: createId("pay"),
+        type: "tool",
+        toolName: "pay",
+        route: "/api/omniclaw/pay",
+        status: payment.ok ? "completed" : "failed",
+        input: { toolId },
+        output: {
+          ...payment,
+          paymentAmount: payment?.data && typeof payment.data === "object"
+            ? String((payment.data as Record<string, unknown>).amount || "0")
+            : "0",
+          paymentMethod:
+            payment?.data && typeof payment.data === "object"
+              ? String((payment.data as Record<string, unknown>).payment_method || "")
+              : "",
+          txHash:
+            payment?.data && typeof payment.data === "object"
+              ? String((payment.data as Record<string, unknown>).tx_hash || "")
+              : "",
+          arcscanUrl:
+            payment?.data && typeof payment.data === "object"
+              ? String((payment.data as Record<string, unknown>).arcscan_url || "")
+              : "",
+          serviceResponse: response,
+        },
+      })
+
+      if (payment.ok) {
+        const paymentData = (payment.data as Record<string, unknown> | undefined) || {}
+        const txHash = (paymentData.tx_hash as string | undefined) || null
+        const arcscanUrl = (paymentData.arcscan_url as string | undefined) || null
+        const label = String(paymentData.label || "Payment")
+        const endpoint = String(paymentData.endpoint || toolId)
+
+        if (txHash) {
+          paymentProofLines.push(
+            `- ${endpoint}: ${label} | tx ${txHash}${arcscanUrl ? ` | ArcScan: ${arcscanUrl}` : ""}`
+          )
+        } else {
+          const transactionId = (paymentData.transaction_id as string | undefined) || null
+          if (transactionId) {
+            paymentProofLines.push(
+              `- ${endpoint}: ${label} | Circle tx id ${transactionId} (onchain confirmation pending)`
+            )
+          } else {
+            paymentProofLines.push(
+              `- ${endpoint}: ${label} | no onchain tx hash returned by OmniClaw`
+            )
+          }
+        }
+
+        // Only add immediate activity row when we have on-chain proof.
+        // Otherwise the backend history will populate once tx hash is indexed.
+        if (txHash) {
+          pushSessionActivity({
+            kind: "payment",
+            service: endpoint,
+            amount: String(paymentData.amount || "0"),
+            hash: txHash,
+            status: "completed",
+            timestamp: new Date().toISOString(),
+          })
+        }
+      }
+    }
+
+    // Background polling for pending proof tx hashes
+    const pendingProofs: Array<{ transactionId: string; endpoint: string; amount: string }> = []
+    for (const step of execution.steps) {
+      const payment = (step.payment as Record<string, unknown>) || {}
+      if (payment.ok) {
+        const paymentData = (payment.data as Record<string, unknown> | undefined) || {}
+        const txHash = (paymentData.tx_hash as string | undefined) || null
+        const transactionId = (paymentData.transaction_id as string | undefined) || null
+        if (!txHash && transactionId) {
+          pendingProofs.push({
+            transactionId,
+            endpoint: String(paymentData.endpoint || step.toolId || ""),
+            amount: String(paymentData.amount || "0"),
+          })
+        }
+      }
+    }
+
+    if (pendingProofs.length > 0) {
+      // Fire-and-forget background resolution
+      void (async () => {
+        for (const pending of pendingProofs) {
+          for (let attempt = 0; attempt < 10; attempt++) {
+            await new Promise((r) => setTimeout(r, 3000))
+            try {
+              const result = await resolveTxHash(pending.transactionId)
+              if (result.ok && result.data.tx_hash) {
+                pushSessionActivity({
+                  kind: "payment",
+                  service: pending.endpoint,
+                  amount: pending.amount,
+                  hash: result.data.tx_hash,
+                  status: "completed",
+                  timestamp: new Date().toISOString(),
+                })
+                emitRefreshEvent()
+                break
+              }
+            } catch {
+              // continue polling
+            }
+          }
+        }
+      })()
+    }
+
+    // Capture product results so user can reference them by number later
+    for (const step of execution.steps) {
+      const response = (step.response as Record<string, unknown>) || {}
+      const responseData = (response.data as Record<string, unknown> | undefined) || {}
+      const results = responseData.results as Array<Record<string, unknown>> | undefined
+      if (Array.isArray(results) && results.length > 0) {
+        lastProductResultsRef.current = results
+      }
+    }
+
+    emitRefreshEvent()
+
+    setSteps((current) =>
+      updateStep(current, 3, {
+        status: "completed",
+        subtitle: `Executed ${execution.steps?.length || 0} step(s).`,
+        subSteps,
+      })
+    )
+
+    setSteps((current) => updateStep(current, 4, { status: "active", subtitle: "Generating final answer..." }))
+
+    let answerText = "Final answer generation failed."
+    try {
+      const finalAnswer = await getFinalAnswer({
+        provider: planState.plan.provider,
+        model: planState.model,
+        originalPrompt: planState.plan.originalPrompt,
+        executedSteps: execution.steps,
+      })
+
+      answerText = finalAnswer.ok
+        ? `${finalAnswer.answer}\n\nTotal paid: ${execution.totalPaidUSDC || "0.0000"} USDC.\n\nPayment proof:\n${paymentProofLines.length ? paymentProofLines.join("\n") : "- No successful payment proof returned."}`
+        : `I couldn't generate the final summary from the provider in time, so here is the payment outcome.\n\nTotal paid: ${execution.totalPaidUSDC || "0.0000"} USDC.\n\nPayment proof:\n${paymentProofLines.length ? paymentProofLines.join("\n") : "- No successful payment proof returned."}`
+    } catch {
+      answerText = `I couldn't generate the final summary from the provider in time, so here is the payment outcome.\n\nTotal paid: ${execution.totalPaidUSDC || "0.0000"} USDC.\n\nPayment proof:\n${paymentProofLines.length ? paymentProofLines.join("\n") : "- No successful payment proof returned."}`
+    } finally {
+      const answerId = createId("assistant")
+      setSteps((current) => updateStep(current, 4, { status: "completed", subtitle: "Final answer ready." }))
+      setMessages((current) => [
+        ...current,
+        {
+          id: answerId,
+          role: "assistant",
+          content: answerText,
+        },
+      ])
+      setDeferredAnswerId(answerId)
+      setPlanState(null)
+      setIsProcessing(false)
+    }
+  }, [planState])
+
+  const cancelPlan = React.useCallback(() => {
+    if (!planState) return
     setMessages((current) => [
       ...current,
       {
-        id: createId("user"),
-        role: "user",
-        content: prompt,
+        id: createId("assistant"),
+        role: "assistant",
+        content: "Plan canceled. No payment executed.",
       },
     ])
-    setInput("")
-    void runDemo(prompt)
-  }, [clarificationRequest, input, isProcessing, runDemo])
+    setSteps((current) => updateStep(current, 2, { status: "failed", subtitle: "Execution canceled by user." }))
+    setPlanState(null)
+    setDeferredAnswerId(null)
+  }, [planState])
 
-  const handleClarificationSubmit = React.useCallback(() => {
-    if (!clarificationRequest?.value.trim()) return
-
-    const clarifiedPrompt = `${clarificationRequest.originalPrompt}\nTwitter handle: ${clarificationRequest.value.trim()}`
-    setMessages((current) => [
-      ...current,
-      {
-        id: createId("user"),
-        role: "user",
-        content: clarificationRequest.value.trim(),
-      },
-    ])
-    setClarificationRequest(null)
-    void runDemo(clarifiedPrompt, { skipClarification: true })
-  }, [clarificationRequest, runDemo])
+  const RouteIcon = selectedEndpoint === "Auto" ? ShuffleIcon : ArrowsSplitIcon
 
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-background">
       <div className="flex h-11 shrink-0 items-center justify-between gap-4 border-b border-divider px-6">
         <h2 className="truncate font-medium text-foreground">{sessionTitle}</h2>
         <p className="shrink-0 text-sm text-muted-foreground">
-          Spent: <span className="font-mono text-payment">{totalSpent}</span> |{" "}
-          <span className="font-mono text-foreground">
-            {apiCalls} APIs called
-          </span>
+          Paid: <span className="font-mono text-payment">{totalPaid} USDC</span> |{" "}
+          <span className="font-mono text-foreground">{apiCalls} API steps</span>
         </p>
       </div>
 
       <ChatContainerRoot className="min-h-0 flex-1">
-        <ChatContainerContent className="space-y-6 px-6 py-6 pb-48">
+        <ChatContainerContent className="space-y-6 px-6 py-6 pb-56">
           {messages.length === 0 ? (
             <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-end gap-4 py-10">
               <div>
-                <h3 className="text-lg font-medium text-foreground">
-                  What should OmniClaw route?
-                </h3>
+                <h3 className="text-lg font-medium text-foreground">What should the agent do?</h3>
                 <p className="mt-2 max-w-xl text-muted-foreground">
-                  Pick a suggestion or enter a request. The demo will inspect
-                  costs, run guards, and show paid API responses as JSON.
+                  AI plans the API workflow. OmniClaw governs the money.
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -695,55 +703,32 @@ export function ChatWindow() {
             </Message>
           ))}
 
-          {showInitialLoader ? (
+          {hasTrace ? (
             <div className="flex justify-start">
-              <div className="rounded-lg border border-divider bg-card px-4 py-3">
-                <Loader
-                  variant="text-shimmer"
-                  text="Reviewing your request..."
-                  size="sm"
-                />
-              </div>
+              <AgentExecutionTrace steps={steps} />
             </div>
           ) : null}
 
-          {!showInitialLoader && (isProcessing || hasTrace) ? (
-            <div className="flex justify-start">
-              <AgentExecutionTrace key={messages.length} steps={steps} />
-            </div>
-          ) : null}
-
-          {finalAssistantMessage ? (
-            <Message
-              key={finalAssistantMessage.id}
-              className="w-full justify-start"
-            >
+          {deferredAnswer ? (
+            <Message className="w-full justify-start">
               <MessageContent
                 markdown
                 className="max-w-[82%] rounded-2xl rounded-tl-md bg-card px-4 py-3 leading-relaxed text-card-foreground shadow-sm"
               >
-                {finalAssistantMessage.content}
+                {deferredAnswer.content}
               </MessageContent>
             </Message>
           ) : null}
 
-          {clarificationRequest ? (
+          {planState ? (
             <div className="flex justify-start">
-              <ClarificationCard
-                request={clarificationRequest}
-                onValueChange={(value) =>
-                  setClarificationRequest((current) =>
-                    current ? { ...current, value } : current
-                  )
-                }
-                onSubmit={handleClarificationSubmit}
-              />
+              <PlanCard planState={planState} onConfirm={confirmPlan} onCancel={cancelPlan} disabled={isProcessing} />
             </div>
           ) : null}
 
           <ChatContainerScrollAnchor />
         </ChatContainerContent>
-        <div className="pointer-events-none absolute inset-x-0 bottom-36 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 bottom-44 flex justify-center">
           <ScrollButton
             variant="outline"
             size="icon"
@@ -757,43 +742,61 @@ export function ChatWindow() {
           <PromptInput
             value={input}
             onValueChange={setInput}
-            onSubmit={handleSubmit}
-            disabled={isProcessing || Boolean(clarificationRequest)}
+            onSubmit={() => {
+              void submitPrompt()
+            }}
+            disabled={isProcessing || Boolean(planState)}
             maxHeight={220}
             className="min-h-31 gap-3 rounded-3xl border-foreground/10 bg-background p-4 shadow-lg ring-0 focus-within:border-primary"
           >
             <PromptInputTextarea
-              placeholder="Ask anything. Your agent will find and pay the right APIs..."
+              placeholder="Ask a task. Example: Who created Linux and how many Twitter followers do they have?"
               className="min-h-16 bg-transparent px-0 py-0 text-foreground placeholder:text-muted-foreground dark:bg-transparent"
             />
             <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between">
               <PromptInputActions className="min-w-0">
                 <Select
                   value={selectedEndpoint}
-                  onValueChange={(value) => {
-                    if (value) setSelectedEndpoint(value)
-                  }}
+                  onValueChange={(value) => value && setSelectedEndpoint(value)}
                   disabled={isProcessing}
                 >
-                  <PromptInputAction tooltip="Select skill">
+                  <PromptInputAction tooltip="Domain focus">
                     <SelectTrigger
                       size="sm"
-                      className="max-w-47.5 border-0 bg-transparent font-mono text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground dark:bg-transparent dark:hover:bg-transparent"
+                      className="max-w-47.5 border-0 bg-transparent font-mono text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground"
                     >
                       <RouteIcon size={14} className="text-route" />
                       <SelectValue />
                     </SelectTrigger>
                   </PromptInputAction>
-                  <SelectContent
-                    side="top"
-                    align="start"
-                    className="w-52 border border-divider bg-card text-foreground"
-                  >
+                  <SelectContent side="top" align="start" className="w-52 border border-divider bg-card text-foreground">
                     {endpoints.map((endpoint) => (
                       <SelectItem key={endpoint} value={endpoint}>
                         {endpoint}
                       </SelectItem>
                     ))}
+                  </SelectContent>
+                </Select>
+
+                <Select
+                  value={selectedProvider}
+                  onValueChange={(value) => setSelectedProvider(value as ProviderOption)}
+                  disabled={isProcessing}
+                >
+                  <PromptInputAction tooltip="Provider">
+                    <SelectTrigger
+                      size="sm"
+                      className="max-w-47.5 border-0 bg-transparent font-mono text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground"
+                    >
+                      <BrainIcon size={14} className="text-route" />
+                      <SelectValue />
+                    </SelectTrigger>
+                  </PromptInputAction>
+                  <SelectContent side="top" align="start" className="w-44 border border-divider bg-card text-foreground">
+                    <SelectItem value="auto">auto</SelectItem>
+                    <SelectItem value="gemini">gemini</SelectItem>
+                    <SelectItem value="featherless">featherless</SelectItem>
+                    <SelectItem value="aivml">aivml</SelectItem>
                   </SelectContent>
                 </Select>
               </PromptInputActions>
@@ -806,55 +809,50 @@ export function ChatWindow() {
                   }}
                   disabled={isProcessing}
                 >
-                  <PromptInputAction tooltip="Select model">
+                  <PromptInputAction tooltip="Model">
                     <SelectTrigger
                       size="sm"
-                      className="max-w-47.5 border-0 bg-transparent font-mono text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground dark:bg-transparent dark:hover:bg-transparent"
+                      className="max-w-52 border-0 bg-transparent font-mono text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground"
                     >
                       <BrainIcon size={14} className="text-route" />
                       <SelectValue />
                     </SelectTrigger>
                   </PromptInputAction>
-                  <SelectContent
-                    side="top"
-                    align="end"
-                    className="w-56 border border-divider bg-card text-foreground"
-                  >
+                  <SelectContent side="top" align="end" className="w-64 border border-divider bg-card text-foreground">
                     {modelGroups.map((group) => (
                       <SelectGroup key={group.provider}>
                         <SelectLabel className="text-sm tracking-widest text-muted-foreground uppercase">
                           {group.provider}
                         </SelectLabel>
                         {group.models.map((model) => (
-                          <SelectItem key={model} value={model}>
-                            {model}
+                          <SelectItem key={model.id} value={model.id} disabled={!model.enabled}>
+                            {model.label} {!model.enabled ? "(missing key)" : ""}
                           </SelectItem>
                         ))}
                       </SelectGroup>
                     ))}
                   </SelectContent>
                 </Select>
-                <PromptInputAction tooltip="Send">
+
+                <PromptInputAction tooltip="Plan">
                   <Button
                     type="button"
-                    disabled={
-                      !input.trim() ||
-                      isProcessing ||
-                      Boolean(clarificationRequest)
-                    }
+                    disabled={!input.trim() || isProcessing || Boolean(planState)}
                     size="icon"
-                    onClick={handleSubmit}
+                    onClick={() => {
+                      void submitPrompt()
+                    }}
                     className="bg-primary text-primary-foreground"
                   >
                     <PaperPlaneRightIcon size={16} weight="bold" />
-                    <span className="sr-only">Send</span>
+                    <span className="sr-only">Plan task</span>
                   </Button>
                 </PromptInputAction>
               </PromptInputActions>
             </div>
           </PromptInput>
           <p className="mt-3 text-center text-sm text-muted-foreground">
-            Payments via x402 nanopayments - USDC on Arc Testnet
+            AI plans the API workflow. OmniClaw governs the money.
           </p>
         </div>
       </div>

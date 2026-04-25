@@ -1,5 +1,6 @@
 "use client"
 
+import * as React from "react"
 import {
   ArrowsHorizontalIcon,
   GaugeIcon,
@@ -10,9 +11,10 @@ import {
   type Icon,
 } from "@phosphor-icons/react"
 
-import { guardItems } from "@/components/guards/guard-data"
+import { fallbackGuardItems, toGuardItems } from "@/components/guards/guard-data"
 import type { GuardIcon } from "@/components/guards/types"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { getConfigStatus, OMNICLAW_REFRESH_EVENT } from "@/lib/omniclaw-client"
 import { cn } from "@/lib/utils"
 
 const guardIcons: Record<GuardIcon, Icon> = {
@@ -24,6 +26,23 @@ const guardIcons: Record<GuardIcon, Icon> = {
 }
 
 export function ActiveGuards() {
+  const [items, setItems] = React.useState(fallbackGuardItems)
+
+  const load = React.useCallback(async () => {
+    const config = await getConfigStatus()
+    setItems(toGuardItems(config.ok ? config.data : undefined))
+  }, [])
+
+  React.useEffect(() => {
+    void load()
+  }, [load])
+
+  React.useEffect(() => {
+    const listener = () => void load()
+    window.addEventListener(OMNICLAW_REFRESH_EVENT, listener)
+    return () => window.removeEventListener(OMNICLAW_REFRESH_EVENT, listener)
+  }, [load])
+
   return (
     <Card className="border border-divider bg-card py-4 text-card-foreground ring-0">
       <CardHeader className="px-4">
@@ -35,7 +54,7 @@ export function ActiveGuards() {
         </div>
       </CardHeader>
       <CardContent className="space-y-2.5 px-4">
-        {guardItems.map((guard) => {
+        {items.map((guard) => {
           const GuardIcon = guardIcons[guard.icon]
 
           return (

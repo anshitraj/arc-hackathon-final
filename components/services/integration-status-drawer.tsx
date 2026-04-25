@@ -9,34 +9,76 @@ import {
   XCircleIcon,
 } from "@phosphor-icons/react"
 
+import {
+  getConfigStatus,
+  getHealth,
+  OMNICLAW_REFRESH_EVENT,
+} from "@/lib/omniclaw-client"
 import { cn } from "@/lib/utils"
 
-const integrationRows = [
-  {
-    label: "Mode",
-    value: "server",
-    status: "success",
-  },
-  {
-    label: "Auth",
-    value: "enabled",
-    status: "success",
-  },
-  {
-    label: "OmniClaw configured",
-    value: "",
-    status: "success",
-  },
-  {
-    label: "AI (Featherless)",
-    value: "",
-    status: "muted",
-  },
-]
+type Row = {
+  label: string
+  value: string
+  status: "success" | "muted"
+}
 
 export function IntegrationStatusDrawer() {
   const [isOpen, setIsOpen] = React.useState(true)
+  const [rows, setRows] = React.useState<Row[]>([
+    { label: "OmniClaw SDK installed", value: "checking", status: "muted" },
+  ])
   const ToggleIcon = isOpen ? CaretDownIcon : CaretUpIcon
+
+  const loadStatus = React.useCallback(async () => {
+    const [health, config] = await Promise.all([getHealth(), getConfigStatus()])
+
+    const supportsPay = Boolean(config.data?.supports?.pay)
+
+    setRows([
+      {
+        label: "OmniClaw SDK installed",
+        value: health.data?.sdk_installed ? "yes" : "no",
+        status: health.data?.sdk_installed ? "success" : "muted",
+      },
+      {
+        label: "Circle API key",
+        value: config.data?.circle_api_key_present ? "present" : "missing",
+        status: config.data?.circle_api_key_present ? "success" : "muted",
+      },
+      {
+        label: "Wallet ID configured",
+        value: config.data?.wallet_id_configured ? "yes" : "no",
+        status: config.data?.wallet_id_configured ? "success" : "muted",
+      },
+      {
+        label: "Network",
+        value: String(config.data?.network || "ARC_TESTNET"),
+        status: "success",
+      },
+      {
+        label: "Payment route",
+        value: supportsPay ? "available" : "unavailable",
+        status: supportsPay ? "success" : "muted",
+      },
+      {
+        label: "AI Provider",
+        value: "Gemini / Featherless",
+        status: "success",
+      },
+    ])
+  }, [])
+
+  React.useEffect(() => {
+    void loadStatus()
+  }, [loadStatus])
+
+  React.useEffect(() => {
+    const listener = () => {
+      void loadStatus()
+    }
+    window.addEventListener(OMNICLAW_REFRESH_EVENT, listener)
+    return () => window.removeEventListener(OMNICLAW_REFRESH_EVENT, listener)
+  }, [loadStatus])
 
   return (
     <section className="border-t border-divider bg-background px-4 py-3">
@@ -59,7 +101,7 @@ export function IntegrationStatusDrawer() {
             <CheckCircleIcon size={14} weight="fill" className="text-success" />
           </div>
           <div className="space-y-2">
-            {integrationRows.map((row) => (
+            {rows.map((row) => (
               <div
                 key={row.label}
                 className="flex items-center justify-between gap-3 text-sm"
@@ -68,8 +110,8 @@ export function IntegrationStatusDrawer() {
                   {row.label}
                 </span>
                 <span className="flex shrink-0 items-center gap-2 font-mono text-foreground">
-                  {row.value ? row.value : null}
-                  {row.value ? null : <StatusIcon status={row.status} />}
+                  {row.value}
+                  <StatusIcon status={row.status} />
                 </span>
               </div>
             ))}

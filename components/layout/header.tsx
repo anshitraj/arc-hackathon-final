@@ -4,7 +4,7 @@ import * as React from "react"
 import { ArrowsClockwiseIcon, SidebarSimpleIcon } from "@phosphor-icons/react"
 
 import { GatewayTransferPopover } from "@/components/wallet/gateway-transfer-popover"
-import { walletBalances } from "@/components/wallet/wallet-data"
+import { toWalletBalances } from "@/components/wallet/wallet-data"
 import { WalletBalanceBadge } from "@/components/wallet/wallet-balance-badge"
 import { Button } from "@/components/ui/button"
 import { SheetTrigger } from "@/components/ui/sheet"
@@ -13,14 +13,40 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
+import {
+  emitRefreshEvent,
+  getBalance,
+  OMNICLAW_REFRESH_EVENT,
+} from "@/lib/omniclaw-client"
 import { cn } from "@/lib/utils"
 
 export function Header() {
   const [isRefreshing, setIsRefreshing] = React.useState(false)
+  const [modeText, setModeText] = React.useState("Unavailable")
+  const [walletBadges, setWalletBadges] = React.useState(toWalletBalances())
+
+  const loadBalances = React.useCallback(async () => {
+    setIsRefreshing(true)
+    const response = await getBalance()
+    setWalletBadges(toWalletBalances(response.ok ? response.data : undefined))
+    setModeText(response.ok ? String(response.data.mode || "live") : "Unavailable")
+    setIsRefreshing(false)
+  }, [])
+
+  React.useEffect(() => {
+    void loadBalances()
+  }, [loadBalances])
+
+  React.useEffect(() => {
+    const listener = () => {
+      void loadBalances()
+    }
+    window.addEventListener(OMNICLAW_REFRESH_EVENT, listener)
+    return () => window.removeEventListener(OMNICLAW_REFRESH_EVENT, listener)
+  }, [loadBalances])
 
   const refreshBalances = () => {
-    setIsRefreshing(true)
-    window.setTimeout(() => setIsRefreshing(false), 900)
+    emitRefreshEvent()
   }
 
   return (
@@ -36,9 +62,12 @@ export function Header() {
       </div>
 
       <div className="hidden items-center gap-2 lg:flex">
-        {walletBalances.map((wallet) => (
+        {walletBadges.map((wallet) => (
           <WalletBalanceBadge key={wallet.label} {...wallet} />
         ))}
+        <div className="rounded-full border border-divider bg-card px-3 py-1 text-xs font-mono uppercase text-muted-foreground">
+          {modeText}
+        </div>
         <Tooltip>
           <TooltipTrigger
             render={
