@@ -7,19 +7,36 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Query
 from pydantic import BaseModel, Field
 
-from backend.omniclaw_adapter import OfficialOmniClawAdapter
-from backend.seller_demo import (
-    api_code_docs,
-    api_general_assistant,
-    api_products,
-    api_market_data,
-    api_search,
-    api_social_profile,
-    api_weather,
-    seller_data,
-    seller_ping,
-    start_seller_demo,
-)
+try:
+    # Works when running from repo root (module path includes `backend.`)
+    from backend.omniclaw_adapter import OfficialOmniClawAdapter
+    from backend.seller_demo import (
+        api_code_docs,
+        api_general_assistant,
+        api_products,
+        api_market_data,
+        api_search,
+        api_social_profile,
+        api_weather,
+        seller_data,
+        seller_ping,
+        start_seller_demo,
+    )
+except ModuleNotFoundError:
+    # Works on Railway when root directory is `backend`
+    from omniclaw_adapter import OfficialOmniClawAdapter
+    from seller_demo import (
+        api_code_docs,
+        api_general_assistant,
+        api_products,
+        api_market_data,
+        api_search,
+        api_social_profile,
+        api_weather,
+        seller_data,
+        seller_ping,
+        start_seller_demo,
+    )
 
 load_dotenv()
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"), override=True)
